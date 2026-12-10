@@ -1,0 +1,15 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Item images are private by default and served exclusively via authorized
+    // backend endpoints or short-lived server-issued signed URLs after EXIF stripping.
+    match /items/{userId}/{allPaths=**} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false; // Uploads must pass backend validation, MIME check, and EXIF stripping
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

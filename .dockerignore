@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+**/node_modules
+**/__pycache__
+**/.venv
+**/venv
+**/.pytest_cache
+**/dist
+backend/local_data
+backend/local_uploads
+*.log
+*serviceAccount*.json
+*credentials*.json
