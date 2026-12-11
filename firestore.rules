@@ -1,3 +1,4 @@
+
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -14,45 +15,44 @@ service cloud.firestore {
       allow read, write: if isOwner(userId);
     }
 
-    // Lost items: owners may read/update their own reports.
-    // All cross-user matching and redacted discovery feeds go through FastAPI backend.
+    // Lost items: reads restricted to the reporting owner.
+    // All writes are handled by the trusted FastAPI backend.
     match /lost_items/{itemId} {
-      allow read: if isSignedIn() && resource.data.reporter_id == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.reporter_id == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.reporter_id == request.auth.uid;
-      allow delete: if false;
+      allow read: if isSignedIn()
+        && resource.data.reporter_id == request.auth.uid;
+      allow write: if false;
     }
 
-    // Found items: STRICTLY private to the finder in direct Firestore access so
-    // distinguishing_features and exact_storage_location can NEVER be leaked client-side.
+    // Found items: private to the finder in direct Firestore access.
+    // Sensitive details remain protected from direct client access.
     match /found_items/{itemId} {
-      allow read: if isSignedIn() && resource.data.reporter_id == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.reporter_id == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.reporter_id == request.auth.uid;
-      allow delete: if false;
+      allow read: if isSignedIn()
+        && resource.data.reporter_id == request.auth.uid;
+      allow write: if false;
     }
 
-    // Matches: accessible only to the lost owner or found reporter involved
+    // Matches: accessible only to the lost owner or found reporter.
     match /matches/{matchId} {
       allow read: if isSignedIn() && (
         resource.data.lost_reporter_id == request.auth.uid ||
         resource.data.found_reporter_id == request.auth.uid
       );
-      allow write: if false; // Managed exclusively by controlled backend orchestrator
+      allow write: if false;
     }
 
-    // Recovery requests: accessible only to claimant or finder; never expose answers to unauthorized users
+    // Recovery requests: accessible only to claimant or finder.
     match /recovery_requests/{requestId} {
       allow read: if isSignedIn() && (
         resource.data.claimant_id == request.auth.uid ||
         resource.data.finder_id == request.auth.uid
       );
-      allow write: if false; // Managed exclusively by backend with human-approval enforcement
+      allow write: if false;
     }
 
-    // Notifications: readable/updatable (read flag) only by recipient
+    // Notifications: recipient-only read and update.
     match /notifications/{notificationId} {
-      allow read, update: if isSignedIn() && resource.data.user_id == request.auth.uid;
+      allow read, update: if isSignedIn()
+        && resource.data.user_id == request.auth.uid;
       allow create, delete: if false;
     }
   }

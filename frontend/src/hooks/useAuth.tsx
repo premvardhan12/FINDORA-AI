@@ -1,7 +1,16 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
@@ -19,7 +28,7 @@ interface AuthContextValue {
   loading: boolean;
   authMode: 'firebase' | 'local_dev';
   login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string, displayName: string) => Promise<void>;
+  register: (email: string, password: string, displayName: string) => Promise<string>;
   sendPasswordReset: (email: string) => Promise<string>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -34,6 +43,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [localToken, setLocalToken] = useState<string | null>(() =>
     sessionStorage.getItem(LOCAL_TOKEN_STORAGE_KEY)
   );
+
+  const authActionInProgress = useRef(false);
 
   const authMode: 'firebase' | 'local_dev' =
     systemStatus?.auth_backend === 'local_dev' || !isFirebaseConfigured
@@ -63,57 +74,117 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let active = true;
+    let unsubscribe: (() => void) | undefined;
+
     const init = async () => {
       try {
         const status = await api.getSystemStatus();
         if (active) setSystemStatus(status);
       } catch {
-        // Backend status check failed; keep fallback defaults
+        // Keep fallback defaults if the backend status check fails.
       }
 
+      if (!active) return;
+
       const fbAuth = getFirebaseAuth();
+
       if (isFirebaseConfigured && fbAuth) {
-        const unsubscribe = onAuthStateChanged(fbAuth, async (fbUser) => {
+        const stopListening = onAuthStateChanged(fbAuth, async (fbUser) => {
           if (!active) return;
+
           if (fbUser) {
-            setTokenProvider(() => fbUser.getIdToken());
-            await refreshProfile();
+            if (!fbUser.emailVerified) {
+              setUser(null);
+
+              if (!authActionInProgress.current) {
+                try {
+                  await signOut(fbAuth);
+                } catch {
+                  // Preserve the current auth state if sign-out fails.
+                }
+              }
+            } else {
+              setTokenProvider(() => fbUser.getIdToken());
+              await refreshProfile();
+            }
           } else {
             setUser(null);
           }
+
           if (active) setLoading(false);
         });
-        return unsubscribe;
+
+        if (active) {
+          unsubscribe = stopListening;
+        } else {
+          stopListening();
+        }
+
+        return;
       }
 
-      // Local dev session restoration
       const existing = sessionStorage.getItem(LOCAL_TOKEN_STORAGE_KEY);
       if (existing) {
         setTokenProvider(async () => existing);
         await refreshProfile();
       }
+
       if (active) setLoading(false);
-      return undefined;
     };
 
-    let unsub: (() => void) | undefined;
-    void init().then((fn) => {
-      unsub = fn;
-    });
+    void init();
 
     return () => {
       active = false;
-      if (unsub) unsub();
+      if (unsubscribe) unsubscribe();
     };
   }, [refreshProfile]);
 
   const login = async (email: string, password: string) => {
     const fbAuth = getFirebaseAuth();
+
     if (authMode === 'firebase' && fbAuth) {
-      const cred = await signInWithEmailAndPassword(fbAuth, email, password);
-      setTokenProvider(() => cred.user.getIdToken());
-      const profile = await api.getMe();
-      setUser(profile);
+      authActionInProgress.current = true;
+
+      try {
+        const cred = await signInWithEmailAndPassword(fbAuth, email, password);
+        await cred.user.reload();
+
+        if (!cred.user.emailVerified) {
+          try {
+            await sendEmailVerification(cred.user);
+          } finally {
+            try {
+              await signOut(fbAuth);
+            } catch {
+              // Preserve the original verification error.
+            }
+          }
+
+          throw new Error(
+            'Your email is not verified yet. We have sent a verification link. Check your inbox or spam folder, verify your email, then sign in again.'
+          );
+        }
+
+        try {
+          setTokenProvider(() => cred.user.getIdToken(true));
+          const profile = await api.getMe();
+          setUser(profile);
+        } catch (error) {
+          setUser(null);
+
+          try {
+            await signOut(fbAuth);
+          } catch {
+            // Preserve the original profile error.
+          }
+
+          throw error;
+        }
+      } finally {
+        authActionInProgress.current = false;
+      }
+
       return;
     }
 
@@ -121,43 +192,81 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     sessionStorage.setItem(LOCAL_TOKEN_STORAGE_KEY, res.access_token);
     setLocalToken(res.access_token);
     setTokenProvider(async () => res.access_token);
+
     const profile = await api.getMe();
     setUser(profile);
   };
 
-  const register = async (email: string, password: string, displayName: string) => {
+  const register = async (
+    email: string,
+    password: string,
+    displayName: string
+  ): Promise<string> => {
     const fbAuth = getFirebaseAuth();
+
     if (authMode === 'firebase' && fbAuth) {
-      const cred = await createUserWithEmailAndPassword(fbAuth, email, password);
-      await updateProfile(cred.user, { displayName });
-      setTokenProvider(() => cred.user.getIdToken(true));
-      const profile = await api.getMe();
-      setUser(profile);
-      return;
+      authActionInProgress.current = true;
+
+      try {
+        const cred = await createUserWithEmailAndPassword(
+          fbAuth,
+          email,
+          password
+        );
+
+        try {
+          await updateProfile(cred.user, { displayName });
+          await sendEmailVerification(cred.user);
+        } finally {
+          try {
+            await signOut(fbAuth);
+          } catch {
+            // Preserve the original registration error.
+          }
+        }
+
+        setUser(null);
+
+        return 'Verification email sent. Check your inbox or spam folder, verify your email, then sign in.';
+      } finally {
+        authActionInProgress.current = false;
+      }
     }
 
-    const res = await api.registerLocal({ email, password, display_name: displayName });
+    const res = await api.registerLocal({
+      email,
+      password,
+      display_name: displayName,
+    });
+
     sessionStorage.setItem(LOCAL_TOKEN_STORAGE_KEY, res.access_token);
     setLocalToken(res.access_token);
     setTokenProvider(async () => res.access_token);
+
     const profile = await api.getMe();
     setUser(profile);
+
+    return '';
   };
 
   const sendPasswordReset = async (email: string): Promise<string> => {
     const fbAuth = getFirebaseAuth();
+
     if (authMode === 'firebase' && fbAuth) {
       await sendPasswordResetEmail(fbAuth, email);
-      return 'Password reset instructions have been dispatched via Firebase Authentication.';
+      return 'Password reset instructions have been sent through Firebase Authentication.';
     }
-    return 'Password reset emails require Firebase Authentication to be configured in .env.';
+
+    return 'Password reset emails require Firebase Authentication to be configured.';
   };
 
   const logout = async () => {
     const fbAuth = getFirebaseAuth();
+
     if (authMode === 'firebase' && fbAuth) {
       await signOut(fbAuth);
     }
+
     sessionStorage.removeItem(LOCAL_TOKEN_STORAGE_KEY);
     setLocalToken(null);
     setUser(null);
@@ -184,8 +293,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
+
   if (!ctx) {
     throw new Error('useAuth must be used inside AuthProvider');
   }
+
   return ctx;
 }

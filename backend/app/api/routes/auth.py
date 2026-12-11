@@ -1,3 +1,4 @@
+
 """Authentication endpoints (Firebase session sync + local_dev JWT auth)."""
 
 from __future__ import annotations
@@ -35,12 +36,13 @@ async def register_local_dev(
     repo: DataRepository = Depends(get_repository),
 ) -> AuthTokenResponse:
     """Register a user in local_dev mode. In Firebase mode, client registers via Firebase SDK."""
-    rate_limiter.check(f"auth:{get_client_ip(request)}", limit=20, window_seconds=60)
     if settings.auth_backend != "local_dev" or settings.environment == "production":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Direct password registration is handled by Firebase Authentication in this environment.",
         )
+
+    rate_limiter.check(f"auth:{get_client_ip(request)}", limit=20, window_seconds=60)
 
     email = str(payload.email).strip().lower()
     if repo.get_user_by_email(email):
@@ -81,12 +83,13 @@ async def login_local_dev(
     repo: DataRepository = Depends(get_repository),
 ) -> AuthTokenResponse:
     """Authenticate a user in local_dev mode and return a signed JWT."""
-    rate_limiter.check(f"auth:{get_client_ip(request)}", limit=25, window_seconds=60)
     if settings.auth_backend != "local_dev" or settings.environment == "production":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Direct password login is handled by Firebase Authentication in this environment.",
         )
+
+    rate_limiter.check(f"auth:{get_client_ip(request)}", limit=25, window_seconds=60)
 
     email = str(payload.email).strip().lower()
     user_record = repo.get_user_by_email(email)

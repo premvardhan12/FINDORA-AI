@@ -1,6 +1,15 @@
+
 import React, { useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { Radar, Mail, Lock, User, ArrowRight, AlertCircle, CheckCircle2 } from 'lucide-react';
+import {
+  Radar,
+  Mail,
+  Lock,
+  User,
+  ArrowRight,
+  AlertCircle,
+  CheckCircle2,
+} from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { GlassCard } from '../components/GlassCard';
 import { MouseGlow } from '../components/MouseGlow';
@@ -48,19 +57,33 @@ export const AuthPage: React.FC = () => {
     }
 
     setSubmitting(true);
+
     try {
       if (mode === 'login') {
         await login(email.trim(), password);
         navigate(redirectTo, { replace: true });
       } else if (mode === 'register') {
-        await register(email.trim(), password, displayName.trim());
-        navigate(redirectTo, { replace: true });
+        const message = await register(
+          email.trim(),
+          password,
+          displayName.trim()
+        );
+
+        if (authMode === 'firebase') {
+          setInfo(message);
+          setMode('login');
+          setPassword('');
+        } else {
+          navigate(redirectTo, { replace: true });
+        }
       } else {
-        const msg = await sendPasswordReset(email.trim());
-        setInfo(msg);
+        const message = await sendPasswordReset(email.trim());
+        setInfo(message);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(
+        err instanceof Error ? err.message : 'Authentication failed.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -69,16 +92,19 @@ export const AuthPage: React.FC = () => {
   return (
     <div className="min-h-screen bg-[#07070B] bg-cyber-grid flex items-center justify-center p-4 relative">
       <MouseGlow />
+
       <div className="w-full max-w-md relative z-10 space-y-6">
         <div className="text-center space-y-2">
           <Link to="/" className="inline-flex items-center gap-2.5 justify-center">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#A855F7] to-[#8B5CF6] flex items-center justify-center shadow-neon">
               <Radar className="w-5 h-5 text-white" />
             </div>
+
             <span className="font-display font-bold text-xl text-white">
               FINDORA <span className="text-[#C084FC]">AI</span>
             </span>
           </Link>
+
           <p className="text-xs text-[#A1A1AA]">
             {authMode === 'firebase'
               ? 'Secured by Firebase Authentication'
@@ -123,6 +149,7 @@ export const AuthPage: React.FC = () => {
                 >
                   Full Name
                 </label>
+
                 <div className="relative">
                   <User className="w-4 h-4 text-[#C084FC] absolute left-3.5 top-3" />
                   <input
@@ -145,6 +172,7 @@ export const AuthPage: React.FC = () => {
               >
                 Email Address
               </label>
+
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#C084FC] absolute left-3.5 top-3" />
                 <input
@@ -167,6 +195,7 @@ export const AuthPage: React.FC = () => {
                 >
                   Password
                 </label>
+
                 <div className="relative">
                   <Lock className="w-4 h-4 text-[#C084FC] absolute left-3.5 top-3" />
                   <input
@@ -193,7 +222,10 @@ export const AuthPage: React.FC = () => {
             )}
 
             {info && (
-              <div className="flex items-center gap-2 text-xs text-[#22C55E] bg-[#22C55E]/10 border border-[#22C55E]/30 rounded-xl px-3.5 py-2.5">
+              <div
+                role="status"
+                className="flex items-center gap-2 text-xs text-[#22C55E] bg-[#22C55E]/10 border border-[#22C55E]/30 rounded-xl px-3.5 py-2.5"
+              >
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>{info}</span>
               </div>
@@ -208,11 +240,12 @@ export const AuthPage: React.FC = () => {
                 {submitting
                   ? 'Processing...'
                   : mode === 'login'
-                  ? 'Sign In to Dashboard'
-                  : mode === 'register'
-                  ? 'Create Verified Account'
-                  : 'Send Reset Instructions'}
+                    ? 'Sign In to Dashboard'
+                    : mode === 'register'
+                      ? 'Create Verified Account'
+                      : 'Send Reset Instructions'}
               </span>
+
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>

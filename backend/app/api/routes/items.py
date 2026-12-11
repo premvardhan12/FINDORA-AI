@@ -66,7 +66,7 @@ async def upload_item_image(
 ) -> ImageUploadResponse:
     """Validate, decode, strip EXIF metadata, and privately store an uploaded item photo."""
     rate_limiter.check(
-        f"upload:{get_client_ip(request)}:{current_user.uid}",
+        f"upload:{current_user.uid}",
         limit=settings.rate_limit_upload_per_minute,
         window_seconds=60,
     )
