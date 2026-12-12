@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api/v1/matches", tags=["matches"])
 
 
 @router.get("", response_model=list[MatchSummaryResponse])
-async def list_my_matches(
+def list_my_matches(
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),
 ) -> list[MatchSummaryResponse]:
@@ -103,7 +103,7 @@ async def run_match_scan(
 
 
 @router.get("/{match_id}", response_model=MatchSummaryResponse)
-async def get_match_detail(
+def get_match_detail(
     match_id: str,
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),

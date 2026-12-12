@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
 
 
 @router.get("/analytics", response_model=DashboardAnalyticsResponse)
-async def get_dashboard_analytics(
+def get_dashboard_analytics(
     current_user: AuthUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     repo: DataRepository = Depends(get_repository),

@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
 
 
 @router.get("", response_model=NotificationListResponse)
-async def list_notifications(
+def list_notifications(
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),
 ) -> NotificationListResponse:
@@ -26,7 +26,7 @@ async def list_notifications(
 
 
 @router.post("/{notification_id}/read", response_model=NotificationView)
-async def mark_notification_read(
+def mark_notification_read(
     notification_id: str,
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),
@@ -51,7 +51,7 @@ async def mark_notification_read(
 
 
 @router.post("/read-all")
-async def mark_all_notifications_read(
+def mark_all_notifications_read(
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),
 ) -> dict[str, int]:

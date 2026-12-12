@@ -29,7 +29,7 @@ router = APIRouter(prefix="/api/v1/recovery", tags=["recovery"])
 
 
 @router.get("", response_model=list[RecoveryRequestView])
-async def list_recovery_requests(
+def list_recovery_requests(
     current_user: AuthUser = Depends(get_current_user),
     repo: DataRepository = Depends(get_repository),
 ) -> list[RecoveryRequestView]:
