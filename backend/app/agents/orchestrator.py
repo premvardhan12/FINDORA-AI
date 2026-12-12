@@ -1,3 +1,4 @@
+
 """Controlled 5-agent orchestrator for FINDORA AI recovery intelligence.
 
 Agents operate strictly through scoped, read-only input snapshots passed by
@@ -154,10 +155,11 @@ class VerificationAgent:
             item_category=found_category,
             distinguishing_features=distinguishing_features,
         )
-        if ai_questions:
-            questions = ai_questions[:4]
-        else:
-            questions = self._deterministic_questions(found_category)
+        questions = (
+            ai_questions[:4]
+            if ai_questions
+            else self._deterministic_questions(found_category)
+        )
 
         elapsed = int((time.perf_counter() - t0) * 1000)
         return questions, AgentExecutionStep(
@@ -196,8 +198,12 @@ class VerificationAgent:
         qa_pairs: list[dict[str, str]],
         gemini: GeminiService,
     ) -> tuple[int, str]:
-        ai_assess = gemini.assess_verification_answers(distinguishing_features, qa_pairs)
-        feat_tokens = set(re.findall(r"[a-z0-9]{3,}", distinguishing_features.lower()))
+        ai_assess = gemini.assess_verification_answers(
+            distinguishing_features, qa_pairs
+        )
+        feat_tokens = set(
+            re.findall(r"[a-z0-9]{3,}", distinguishing_features.lower())
+        )
         ans_text = " ".join(p["answer"] for p in qa_pairs).lower()
         ans_tokens = set(re.findall(r"[a-z0-9]{3,}", ans_text))
 
@@ -208,8 +214,13 @@ class VerificationAgent:
             det_score = 0
 
         if ai_assess is not None:
-            blended = int(round(0.45 * det_score + 0.55 * ai_assess.alignment_score))
-            summary = f"{ai_assess.assessment_summary} (Token overlap check: {det_score}%)"
+            blended = int(
+                round(0.45 * det_score + 0.55 * ai_assess.alignment_score)
+            )
+            summary = (
+                f"{ai_assess.assessment_summary} "
+                f"(Token overlap check: {det_score}%)"
+            )
             return max(0, min(100, blended)), summary
 
         return (
@@ -294,7 +305,9 @@ class AgentOrchestrator:
         self._agent4 = NotificationAgent()
         self._agent5 = RecoveryCoordinator()
 
-    def _load_image_tuple(self, image_id: Optional[str]) -> Optional[tuple[bytes, str]]:
+    def _load_image_tuple(
+        self, image_id: Optional[str]
+    ) -> Optional[tuple[bytes, str]]:
         if not image_id:
             return None
         meta = self._repo.get_image_meta(image_id)
@@ -337,36 +350,169 @@ class AgentOrchestrator:
         )
         return analysis
 
-    def run_matching_for_item(self, source_item: dict[str, Any]) -> list[dict[str, Any]]:
+    def _get_matching_candidates(
+        self, target_type: str
+    ) -> list[dict[str, Any]]:
+        """Retrieve active and matched reports without duplicates."""
+        candidates = self._repo.list_items(
+            report_type=target_type, status_filter="active"
+        )
+        candidates.extend(
+            self._repo.list_items(
+                report_type=target_type, status_filter="matched"
+            )
+        )
+
+        unique_candidates: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for candidate in candidates:
+            candidate_id = candidate.get("id")
+            if not candidate_id or candidate_id in seen_ids:
+                continue
+            seen_ids.add(candidate_id)
+            unique_candidates.append(candidate)
+
+        return unique_candidates
+
+    def _build_match_record(
+        self,
+        lost_item: dict[str, Any],
+        found_item: dict[str, Any],
+        eval_res: HybridMatchComputation,
+        step_match: AgentExecutionStep,
+        existing: Optional[dict[str, Any]],
+    ) -> tuple[dict[str, Any], str]:
+        """Build a match record while preserving existing workflow state."""
+        trace: list[dict[str, Any]] = [
+            step_match.model_dump(mode="json")
+        ]
+        questions: list[str] = []
+        workflow_state = WorkflowState.CANDIDATE_MATCHES_EVALUATED
+
+        if eval_res.confidence_score >= 55:
+            questions, step_verif = self._agent3.prepare_questions(
+                found_title=str(found_item.get("title") or ""),
+                found_category=str(found_item.get("category") or "Other"),
+                distinguishing_features=str(
+                    found_item.get("distinguishing_features") or ""
+                ),
+                gemini=self._gemini,
+            )
+            trace.append(step_verif.model_dump(mode="json"))
+            workflow_state = WorkflowState.VERIFICATION_QUESTIONS_PREPARED
+
+        match_id = (
+            existing["id"]
+            if existing
+            else f"match_{uuid.uuid4().hex[:16]}"
+        )
+        now_iso = utc_now_iso()
+
+        should_notify = (
+            eval_res.confidence_score >= 55
+            and (existing is None or not existing.get("notified_at"))
+        )
+        notified_at = existing.get("notified_at") if existing else None
+
+        if should_notify:
+            step_notif = self._agent4.notify_match(
+                notifier=self._notifier,
+                lost_owner_id=str(lost_item["reporter_id"]),
+                found_reporter_id=str(found_item["reporter_id"]),
+                item_title=str(lost_item["title"]),
+                confidence_score=eval_res.confidence_score,
+                match_id=match_id,
+            )
+            trace.append(step_notif.model_dump(mode="json"))
+            notified_at = now_iso
+            workflow_state = WorkflowState.MATCH_NOTIFIED
+
+        verification_status = (
+            existing.get("verification_status")
+            if existing
+            else VerificationStatus.UNREQUESTED.value
+        )
+
+        preserved_states = (
+            WorkflowState.VERIFICATION_SUBMITTED.value,
+            WorkflowState.UNDER_FINDER_REVIEW.value,
+            WorkflowState.APPROVED_FOR_HANDOVER.value,
+            WorkflowState.RECOVERED.value,
+        )
+        if existing and existing.get("workflow_state") in preserved_states:
+            workflow_state = WorkflowState(existing["workflow_state"])
+
+        record = {
+            "id": match_id,
+            "lost_item_id": lost_item["id"],
+            "found_item_id": found_item["id"],
+            "lost_reporter_id": lost_item["reporter_id"],
+            "found_reporter_id": found_item["reporter_id"],
+            "match_status": eval_res.match_status,
+            "item_category": str(lost_item.get("category") or "Other"),
+            "visual_similarity": eval_res.visual_similarity,
+            "description_similarity": eval_res.description_similarity,
+            "location_proximity": eval_res.location_proximity,
+            "time_proximity": eval_res.time_proximity,
+            "deterministic_score": eval_res.deterministic_score,
+            "ai_raw_score": eval_res.ai_raw_score,
+            "confidence_score": eval_res.confidence_score,
+            "ai_mode": eval_res.ai_mode,
+            "matching_characteristics": eval_res.matching_characteristics,
+            "differences": eval_res.differences,
+            "reasoning": eval_res.reasoning,
+            "recommended_action": eval_res.recommended_action,
+            "verification_questions": questions
+            or (existing.get("verification_questions") if existing else []),
+            "verification_status": verification_status,
+            "workflow_state": workflow_state.value,
+            "agent_trace": trace,
+            "notified_at": notified_at,
+            "created_at": existing["created_at"] if existing else now_iso,
+            "updated_at": now_iso,
+        }
+
+        return record, match_id
+
+    def _update_matched_item_statuses(
+        self,
+        lost_item: dict[str, Any],
+        found_item: dict[str, Any],
+    ) -> None:
+        """Mark reports as matched when their current status is active."""
+        if lost_item.get("status") == "active":
+            self._repo.update_item(
+                lost_item["id"], {"status": "matched"}
+            )
+
+        if found_item.get("status") == "active":
+            self._repo.update_item(
+                found_item["id"], {"status": "matched"}
+            )
+
+    def run_matching_for_item(
+        self, source_item: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Evaluate source_item against opposite-type active reports."""
         source_type = source_item.get("report_type")
         target_type = "found" if source_type == "lost" else "lost"
-        candidates = self._repo.list_items(report_type=target_type, status_filter="active")
-        candidates.extend(
-            self._repo.list_items(report_type=target_type, status_filter="matched")
-        )
 
-        # Deduplicate candidates and skip self-reported pairs in normal user matching
-        seen_ids: set[str] = set()
-        results: list[dict[str, Any]] = []
+        candidates = self._get_matching_candidates(target_type)
         source_img = self._load_image_tuple(source_item.get("image_id"))
+        results: list[dict[str, Any]] = []
 
-        for cand in candidates:
-            cid = cand.get("id")
-            if not cid or cid in seen_ids:
-                continue
-            seen_ids.add(cid)
-
-            # Avoid matching a user's own lost item with their own found item unless distinct
-            if cand.get("reporter_id") == source_item.get("reporter_id"):
+        for candidate in candidates:
+            # Skip pairs reported by the same user.
+            if candidate.get("reporter_id") == source_item.get("reporter_id"):
                 continue
 
-            lost_item = source_item if source_type == "lost" else cand
-            found_item = cand if source_type == "lost" else source_item
-            cand_img = self._load_image_tuple(cand.get("image_id"))
+            lost_item = source_item if source_type == "lost" else candidate
+            found_item = candidate if source_type == "lost" else source_item
 
-            lost_img = source_img if source_type == "lost" else cand_img
-            found_img = cand_img if source_type == "lost" else source_img
+            candidate_img = self._load_image_tuple(candidate.get("image_id"))
+            lost_img = source_img if source_type == "lost" else candidate_img
+            found_img = candidate_img if source_type == "lost" else source_img
 
             eval_res, step_match = self._agent2.run(
                 lost_item=lost_item,
@@ -376,100 +522,30 @@ class AgentOrchestrator:
                 found_image=found_img,
             )
 
-            # Persist meaningful candidates (>= 35%) so UI can show strong/potential/weak matches
             if eval_res.confidence_score < 35:
                 continue
 
-            existing = self._repo.find_match_by_pair(lost_item["id"], found_item["id"])
-            trace: list[dict[str, Any]] = [step_match.model_dump(mode="json")]
-
-            questions: list[str] = []
-            workflow_state = WorkflowState.CANDIDATE_MATCHES_EVALUATED
-            if eval_res.confidence_score >= 55:
-                questions, step_verif = self._agent3.prepare_questions(
-                    found_title=str(found_item.get("title") or ""),
-                    found_category=str(found_item.get("category") or "Other"),
-                    distinguishing_features=str(
-                        found_item.get("distinguishing_features") or ""
-                    ),
-                    gemini=self._gemini,
-                )
-                trace.append(step_verif.model_dump(mode="json"))
-                workflow_state = WorkflowState.VERIFICATION_QUESTIONS_PREPARED
-
-            match_id = existing["id"] if existing else f"match_{uuid.uuid4().hex[:16]}"
-            now_iso = utc_now_iso()
-
-            should_notify = (
-                eval_res.confidence_score >= 55
-                and (existing is None or not existing.get("notified_at"))
+            existing = self._repo.find_match_by_pair(
+                lost_item["id"], found_item["id"]
             )
-            notified_at = existing.get("notified_at") if existing else None
-            if should_notify:
-                step_notif = self._agent4.notify_match(
-                    notifier=self._notifier,
-                    lost_owner_id=str(lost_item["reporter_id"]),
-                    found_reporter_id=str(found_item["reporter_id"]),
-                    item_title=str(lost_item["title"]),
-                    confidence_score=eval_res.confidence_score,
-                    match_id=match_id,
-                )
-                trace.append(step_notif.model_dump(mode="json"))
-                notified_at = now_iso
-                workflow_state = WorkflowState.MATCH_NOTIFIED
-
-            verif_status = (
-                existing.get("verification_status")
-                if existing
-                else VerificationStatus.UNREQUESTED.value
+            record, match_id = self._build_match_record(
+                lost_item=lost_item,
+                found_item=found_item,
+                eval_res=eval_res,
+                step_match=step_match,
+                existing=existing,
             )
-            if existing and existing.get("workflow_state") in (
-                WorkflowState.VERIFICATION_SUBMITTED.value,
-                WorkflowState.UNDER_FINDER_REVIEW.value,
-                WorkflowState.APPROVED_FOR_HANDOVER.value,
-                WorkflowState.RECOVERED.value,
-            ):
-                workflow_state = WorkflowState(existing["workflow_state"])
 
-            record = {
-                "id": match_id,
-                "lost_item_id": lost_item["id"],
-                "found_item_id": found_item["id"],
-                "lost_reporter_id": lost_item["reporter_id"],
-                "found_reporter_id": found_item["reporter_id"],
-                "match_status": eval_res.match_status,
-                "item_category": str(lost_item.get("category") or "Other"),
-                "visual_similarity": eval_res.visual_similarity,
-                "description_similarity": eval_res.description_similarity,
-                "location_proximity": eval_res.location_proximity,
-                "time_proximity": eval_res.time_proximity,
-                "deterministic_score": eval_res.deterministic_score,
-                "ai_raw_score": eval_res.ai_raw_score,
-                "confidence_score": eval_res.confidence_score,
-                "ai_mode": eval_res.ai_mode,
-                "matching_characteristics": eval_res.matching_characteristics,
-                "differences": eval_res.differences,
-                "reasoning": eval_res.reasoning,
-                "recommended_action": eval_res.recommended_action,
-                "verification_questions": questions
-                or (existing.get("verification_questions") if existing else []),
-                "verification_status": verif_status,
-                "workflow_state": workflow_state.value,
-                "agent_trace": trace,
-                "notified_at": notified_at,
-                "created_at": existing["created_at"] if existing else now_iso,
-                "updated_at": now_iso,
-            }
             saved = self._repo.upsert_match(match_id, record)
             results.append(saved)
 
             if eval_res.confidence_score >= 55:
-                if lost_item.get("status") == "active":
-                    self._repo.update_item(lost_item["id"], {"status": "matched"})
-                if found_item.get("status") == "active":
-                    self._repo.update_item(found_item["id"], {"status": "matched"})
+                self._update_matched_item_statuses(lost_item, found_item)
 
-        results.sort(key=lambda r: int(r.get("confidence_score") or 0), reverse=True)
+        results.sort(
+            key=lambda result: int(result.get("confidence_score") or 0),
+            reverse=True,
+        )
         return results
 
     def assess_claim_answers(
@@ -478,10 +554,16 @@ class AgentOrchestrator:
         qa_pairs: list[dict[str, str]],
     ) -> tuple[int, str]:
         return self._agent3.assess_answers(
-            distinguishing_features=str(found_item.get("distinguishing_features") or ""),
+            distinguishing_features=str(
+                found_item.get("distinguishing_features") or ""
+            ),
             qa_pairs=qa_pairs,
             gemini=self._gemini,
         )
 
-    def coordinator_step(self, state: WorkflowState, summary: str) -> dict[str, Any]:
-        return self._agent5.record_transition(state, summary).model_dump(mode="json")
+    def coordinator_step(
+        self, state: WorkflowState, summary: str
+    ) -> dict[str, Any]:
+        return self._agent5.record_transition(
+            state, summary
+        ).model_dump(mode="json")
